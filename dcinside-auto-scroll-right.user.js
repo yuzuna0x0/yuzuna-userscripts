@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         DCinside Auto Scroll Right
 // @namespace    http://tampermonkey.net/
-// @version      1.0.0
+// @version      1.0.1
 // @description  디시인사이드 분할 화면에서 우측이 잘릴 때 자동으로 우측으로 스크롤
-// @author       You
+// @author       yuzuna0x0
 // @match        https://gall.dcinside.com/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=dcinside.com
 // @grant        none

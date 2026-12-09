@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Player Tools
 // @namespace    https://github.com/yuzuna0x0
-// @version      1.0.1
+// @version      1.0.2
 // @description  동영상 프레임 캡처, 화질 고정, 썸네일 다운로드, 배속 조절
 // @author       yuzuna0x0
 // @homepageURL  https://github.com/yuzuna0x0/yuzuna-userscripts
@@ -27,12 +27,13 @@
     ["hd1440", "1440p"], ["hd1080", "1080p"], ["hd720", "720p"],
     ["large", "480p"], ["medium", "360p"], ["small", "240p"], ["tiny", "144p"]
   ];
+  const qualityOptions = [["auto", "화질 자동"], ["max", "최대 화질"], ...qualities];
   const speedKey = "yt/videoPlaySpeed";
   const qualityKey = "yt/videoQuality";
   const savedSpeed = Number(GM_getValue(speedKey, 1));
   const savedQuality = GM_getValue(qualityKey, "auto");
   let speed = speeds.includes(savedSpeed) ? savedSpeed : 1;
-  let quality = qualities.some(([code]) => code === savedQuality) ? savedQuality : "auto";
+  let quality = qualityOptions.some(([code]) => code === savedQuality) ? savedQuality : "auto";
   let qualityTimer;
   let activeVideo;
   let toolbar;
@@ -153,7 +154,7 @@
       drawableToPng(video, video.videoWidth, video.videoHeight),
       videoMetadata(videoId, false)
     ]);
-    saveBlob(png, [title, channel, time].join("_") + ".png");
+    saveBlob(png, [title, channel, time].join("_") + "(" + videoId + ").png");
   }
 
   function fetchThumbnail(url) {
@@ -196,7 +197,7 @@
       } catch {
         continue;
       }
-      saveBlob(png, metadata.join("_") + ".png");
+      saveBlob(png, metadata.join("_") + "(" + videoId + ").png");
       return;
     }
     throw new Error("다운로드할 썸네일이 없습니다.");
@@ -208,9 +209,10 @@
     }
   }
 
-  function applyQuality(reset) {
+  function applyQuality(videoId, reset) {
     const player = unsafeWindow.document.getElementById("movie_player");
-    if (!player) {
+    const playerVideoId = player?.getVideoData?.()?.video_id;
+    if (!player || (playerVideoId && playerVideoId !== videoId)) {
       return false;
     }
     if (quality === "auto") {
@@ -220,7 +222,7 @@
       return true;
     }
     const available = player.getAvailableQualityLevels?.();
-    const start = qualities.findIndex(([code]) => code === quality);
+    const start = quality === "max" ? 0 : qualities.findIndex(([code]) => code === quality);
     const target = qualities.slice(start).find(([code]) => available?.includes(code))?.[0];
     if (!target) {
       return false;
@@ -238,14 +240,18 @@
 
   function scheduleQuality(reset = false) {
     clearTimeout(qualityTimer);
-    if (!getVideoId() || (quality === "auto" && !reset)) {
+    const videoId = getVideoId();
+    if (!videoId || (quality === "auto" && !reset)) {
       return;
     }
     let attempts = 0;
     function retry() {
+      if (getVideoId() !== videoId) {
+        return;
+      }
       attempts += 1;
       try {
-        if (applyQuality(reset)) {
+        if (applyQuality(videoId, reset)) {
           return;
         }
       } catch (error) {
@@ -408,7 +414,7 @@
     element.append(
       makeAction("캡처", "현재 프레임을 PNG로 저장", captureFrame),
       makeAction("썸네일", "썸네일을 PNG로 저장", downloadThumbnail),
-      makeMenu("ytpt-quality", "화질", [["auto", "화질 자동"], ...qualities], quality, value => {
+      makeMenu("ytpt-quality", "화질", qualityOptions, quality, value => {
         quality = value;
         GM_setValue(qualityKey, value);
         scheduleQuality(true);

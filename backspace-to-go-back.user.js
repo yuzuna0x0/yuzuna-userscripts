@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Backspace to Go Back
 // @namespace    http://tampermonkey.net/
-// @version      1.0.0
+// @version      1.0.1
 // @description  입력창이 아닐 때 Backspace 키로 웹페이지 뒤로가기 실행
-// @author       You
+// @author       yuzuna0x0
 // @match        *://*/*
 // @grant        none
 // @updateURL    https://raw.githubusercontent.com/yuzuna0x0/yuzuna-userscripts/main/backspace-to-go-back.user.js
