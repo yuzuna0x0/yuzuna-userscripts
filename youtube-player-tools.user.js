@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Player Tools
 // @namespace    https://github.com/yuzuna0x0
-// @version      1.0.2
+// @version      1.0.3
 // @description  동영상 프레임 캡처, 화질 고정, 썸네일 다운로드, 배속 조절
 // @author       yuzuna0x0
 // @homepageURL  https://github.com/yuzuna0x0/yuzuna-userscripts
@@ -27,13 +27,14 @@
     ["hd1440", "1440p"], ["hd1080", "1080p"], ["hd720", "720p"],
     ["large", "480p"], ["medium", "360p"], ["small", "240p"], ["tiny", "144p"]
   ];
-  const qualityOptions = [["auto", "화질 자동"], ["max", "최대 화질"], ...qualities];
+  const qualityModes = [["auto", "화질 자동"], ["max", "최대 화질"]];
+  const qualityLabels = new Map([...qualityModes, ...qualities]);
   const speedKey = "yt/videoPlaySpeed";
   const qualityKey = "yt/videoQuality";
   const savedSpeed = Number(GM_getValue(speedKey, 1));
   const savedQuality = GM_getValue(qualityKey, "auto");
   let speed = speeds.includes(savedSpeed) ? savedSpeed : 1;
-  let quality = qualityOptions.some(([code]) => code === savedQuality) ? savedQuality : "auto";
+  let quality = qualityLabels.has(savedQuality) ? savedQuality : "auto";
   let qualityTimer;
   let activeVideo;
   let toolbar;
@@ -41,8 +42,12 @@
   let closeOpenMenu;
 
   function getVideoId() {
-    const id = new URL(location.href).searchParams.get("v");
-    return location.pathname === "/watch" && /^[\w-]{11}$/.test(id ?? "") ? id : null;
+    const url = new URL(location.href);
+    if (url.pathname === "/watch") {
+      const id = url.searchParams.get("v");
+      return /^[\w-]{11}$/.test(id ?? "") ? id : null;
+    }
+    return url.pathname.match(/^\/live\/([\w-]{11})\/?$/)?.[1] ?? null;
   }
 
   function filenamePart(value, maxLength) {
@@ -209,10 +214,77 @@
     }
   }
 
-  function applyQuality(videoId, reset) {
+  function getCurrentPlayer(videoId) {
     const player = unsafeWindow.document.getElementById("movie_player");
     const playerVideoId = player?.getVideoData?.()?.video_id;
-    if (!player || (playerVideoId && playerVideoId !== videoId)) {
+    return player && (!playerVideoId || playerVideoId === videoId) ? player : null;
+  }
+
+  function getPlayerQualities(player) {
+    const data = player?.getAvailableQualityData?.();
+    const listed = Array.isArray(data)
+      ? data.filter(entry => qualities.some(([code]) => code === entry?.quality))
+      : [];
+    const levels = listed.length
+      ? listed.filter(entry => entry.isPlayable !== false).map(entry => entry.quality)
+      : player?.getAvailableQualityLevels?.() ?? [];
+    return { listed, available: new Set(levels) };
+  }
+
+  function getQualityOptions() {
+    const videoId = getVideoId();
+    try {
+      const player = videoId && getCurrentPlayer(videoId);
+      if (!player) {
+        return qualityModes;
+      }
+      const { listed, available } = getPlayerQualities(player);
+      const fps = new Map();
+      function recordFps(target, code, label, value) {
+        const rate = Math.round(Number(value) || Number(label?.match?.(/p\s*(\d+)/i)?.[1]) || 0);
+        if (rate >= 60 && rate > (target.get(code) ?? 0)) {
+          target.set(code, rate);
+        }
+      }
+      for (const entry of listed) {
+        if (entry.isPlayable !== false) {
+          recordFps(fps, entry.quality, entry.qualityLabel, entry.fps);
+        }
+      }
+      let playerResponse;
+      try {
+        playerResponse = player.getPlayerResponse?.();
+      } catch (error) {
+        console.warn("YouTube Player Tools: 프레임 정보를 읽을 수 없습니다.", error);
+      }
+      const formatFps = new Map();
+      for (const response of [playerResponse, unsafeWindow.ytInitialPlayerResponse]) {
+        if (response?.videoDetails?.videoId !== videoId) {
+          continue;
+        }
+        const { adaptiveFormats = [], formats = [] } = response.streamingData ?? {};
+        for (const format of [...adaptiveFormats, ...formats]) {
+          const code = qualities.find(([, label]) => format.qualityLabel?.startsWith(label))?.[0]
+            ?? format.quality;
+          if (available.has(code)) {
+            recordFps(formatFps, code, format.qualityLabel, format.fps);
+          }
+        }
+      }
+      return [
+        ...qualityModes,
+        ...qualities.filter(([code]) => available.has(code))
+          .map(([code, label]) => [code, label + (fps.get(code) ?? formatFps.get(code) ?? "")])
+      ];
+    } catch (error) {
+      console.warn("YouTube Player Tools: 화질 목록을 읽을 수 없습니다.", error);
+      return qualityModes;
+    }
+  }
+
+  function applyQuality(videoId, reset) {
+    const player = getCurrentPlayer(videoId);
+    if (!player) {
       return false;
     }
     if (quality === "auto") {
@@ -221,9 +293,9 @@
       }
       return true;
     }
-    const available = player.getAvailableQualityLevels?.();
+    const { available } = getPlayerQualities(player);
     const start = quality === "max" ? 0 : qualities.findIndex(([code]) => code === quality);
-    const target = qualities.slice(start).find(([code]) => available?.includes(code))?.[0];
+    const target = qualities.slice(start).find(([code]) => available.has(code))?.[0];
     if (!target) {
       return false;
     }
@@ -271,7 +343,7 @@
     scheduleQuality();
   }
 
-  function makeMenu(id, label, options, selected, onSelect) {
+  function makeMenu(id, label, getOptions, selected, onSelect) {
     const group = document.createElement("div");
     group.className = "ytpt-menu-group";
     const trigger = document.createElement("button");
@@ -320,6 +392,9 @@
         return;
       }
       closeOpenMenu?.();
+      if (typeof getOptions === "function") {
+        renderOptions(getOptions());
+      }
       panel.showPopover();
       closeOpenMenu = close;
       trigger.setAttribute("aria-expanded", "true");
@@ -333,24 +408,28 @@
       closeTimer = setTimeout(close, 180);
     }
 
-    for (const [value, text] of options) {
-      const option = document.createElement("button");
-      option.type = "button";
-      option.textContent = text;
-      option.setAttribute("aria-pressed", String(value === selected));
-      if (value === selected) {
-        updateLabel(text);
+    function renderOptions(options) {
+      panel.replaceChildren();
+      const selectedText = options.find(([value]) => value === selected)?.[1];
+      updateLabel(selectedText ?? qualityLabels.get(selected) ?? label);
+      for (const [value, text] of options) {
+        const option = document.createElement("button");
+        option.type = "button";
+        option.textContent = text;
+        option.setAttribute("aria-pressed", String(value === selected));
+        option.addEventListener("click", () => {
+          panel.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+          option.setAttribute("aria-pressed", "true");
+          selected = value;
+          updateLabel(text);
+          onSelect(value);
+          close();
+          trigger.focus({ preventScroll: true });
+        });
+        panel.append(option);
       }
-      option.addEventListener("click", () => {
-        panel.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
-        option.setAttribute("aria-pressed", "true");
-        updateLabel(text);
-        onSelect(value);
-        close();
-        trigger.focus({ preventScroll: true });
-      });
-      panel.append(option);
     }
+    renderOptions(typeof getOptions === "function" ? getOptions() : getOptions);
     trigger.addEventListener("pointerenter", event => {
       if (event.pointerType !== "touch") {
         open();
@@ -362,7 +441,7 @@
     trigger.addEventListener("click", event => {
       open();
       if (event.detail === 0) {
-        panel.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+        (panel.querySelector('[aria-pressed="true"]') ?? panel.firstElementChild)?.focus({ preventScroll: true });
       }
     });
     group.addEventListener("focusout", event => {
@@ -378,7 +457,7 @@
       } else if (event.key === "ArrowDown" && event.target === trigger) {
         event.preventDefault();
         open();
-        panel.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+        (panel.querySelector('[aria-pressed="true"]') ?? panel.firstElementChild)?.focus({ preventScroll: true });
       }
     });
     group.append(trigger, panel);
@@ -414,7 +493,7 @@
     element.append(
       makeAction("캡처", "현재 프레임을 PNG로 저장", captureFrame),
       makeAction("썸네일", "썸네일을 PNG로 저장", downloadThumbnail),
-      makeMenu("ytpt-quality", "화질", qualityOptions, quality, value => {
+      makeMenu("ytpt-quality", "화질", getQualityOptions, quality, value => {
         quality = value;
         GM_setValue(qualityKey, value);
         scheduleQuality(true);
@@ -464,10 +543,10 @@
     "#ytpt-controls button{color:#fff;background:transparent;border:0;padding:4px 6px;font:inherit;line-height:1.2;cursor:pointer;text-shadow:0 1px 3px #000,0 0 4px #000}",
     "#ytpt-controls button:hover,#ytpt-controls button[aria-expanded=true]{text-decoration:underline;text-underline-offset:3px}",
     "#ytpt-controls button:disabled{opacity:.55;cursor:wait}",
-    ".ytpt-menu-panel{position:fixed;inset:auto;margin:0;min-width:7rem;overflow-y:auto;overscroll-behavior:contain;padding:4px;color:#fff;background:rgba(20,20,20,.88);border:1px solid rgba(255,255,255,.28);border-radius:7px;box-shadow:0 4px 14px #0008;backdrop-filter:blur(8px)}",
-    ".ytpt-menu-panel button{display:block;width:100%;color:#fff;background:transparent;border:0;border-radius:4px;padding:6px 10px;font:500 13px/1.25 system-ui,sans-serif;text-align:left;cursor:pointer;white-space:nowrap}",
-    ".ytpt-menu-panel button[aria-pressed=true]{color:#fff;font-weight:700;background:#ffffff24}",
-    ".ytpt-menu-panel button:hover,.ytpt-menu-panel button:focus-visible{background:#ffffff3d}"
+    ".ytpt-menu-panel{position:fixed;inset:auto;margin:0;min-width:7rem;overflow-y:auto;overscroll-behavior:contain;padding:3px;color:#fff;background:transparent;border:0}",
+    ".ytpt-menu-panel button{display:block;width:100%;color:#fff;background:transparent;border:0;border-radius:5px;padding:6px 10px;font:600 13px/1.25 system-ui,sans-serif;text-align:left;cursor:pointer;white-space:nowrap;text-shadow:0 1px 2px #000,0 0 4px #000,0 0 8px #000}",
+    ".ytpt-menu-panel button[aria-pressed=true]{font-weight:750;text-decoration:underline;text-underline-offset:3px}",
+    ".ytpt-menu-panel button:hover,.ytpt-menu-panel button:focus-visible{background:#1b1b1b66;backdrop-filter:blur(4px)}"
   ].join("\n"));
   document.addEventListener("pointerdown", event => {
     if (!toolbar?.contains(event.target)) {
