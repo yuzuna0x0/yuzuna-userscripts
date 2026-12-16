@@ -1,25 +1,55 @@
 // ==UserScript==
 // @name         YouTube Player Tools
 // @namespace    https://github.com/yuzuna0x0
-// @version      1.0.3
-// @description  동영상 프레임 캡처, 화질 고정, 썸네일 다운로드, 배속 조절
+// @version      1.0.4
+// @description  동영상 프레임 캡처, 화질 고정, 썸네일 다운로드, 배속 조절, 음소거한 라이브 자동 복귀
 // @author       yuzuna0x0
 // @homepageURL  https://github.com/yuzuna0x0/yuzuna-userscripts
 // @match        https://www.youtube.com/*
-// @noframes
+// @match        https://*.youtube.com/embed*
+// @match        https://*.youtube-nocookie.com/embed*
 // @run-at       document-idle
 // @grant        GM_addStyle
+// @grant        GM_addValueChangeListener
 // @grant        GM_getValue
+// @grant        GM_registerMenuCommand
 // @grant        GM_setValue
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @connect      i.ytimg.com
+// @connect      www.youtube.com
 // @updateURL    https://raw.githubusercontent.com/yuzuna0x0/yuzuna-userscripts/main/youtube-player-tools.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuzuna0x0/yuzuna-userscripts/main/youtube-player-tools.user.js
 // ==/UserScript==
 
 (() => {
   "use strict";
+
+  const isFramed = window.self !== window.top;
+  const isEmbed = /^\/embed(?:\/|$)/.test(location.pathname);
+  const isYouTubePage = !isFramed && location.hostname === "www.youtube.com";
+  if (!isYouTubePage && !isEmbed) {
+    return;
+  }
+
+  const externalEmbedsKey = "yt/useExternalEmbeds";
+  const ancestors = Array.from(location.ancestorOrigins ?? []);
+  const holodexOrigin = /^https:\/\/(?:[\w-]+\.)*holodex\.net(?:\/|$)/i;
+  const isHolodexEmbed = isEmbed && [...ancestors, document.referrer].some(
+    origin => holodexOrigin.test(origin)
+  );
+  const alwaysEnabled = isYouTubePage || isHolodexEmbed;
+  let toolsEnabled = false;
+  let externalEmbedsEnabled;
+  let menuId;
+
+  function registerEmbedSetting(enabled) {
+    const label = "다른 사이트의 유튜브 플레이어: " + (enabled ? "켜짐 → 끄기" : "꺼짐 → 켜기");
+    menuId = GM_registerMenuCommand(label, () => {
+      GM_setValue(externalEmbedsKey, !enabled);
+      updateEmbedSetting(!enabled);
+    }, { id: menuId, title: "YouTube와 Holodex에서는 항상 사용합니다." });
+  }
 
   const speeds = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
   const qualities = [
@@ -37,15 +67,48 @@
   let quality = qualityLabels.has(savedQuality) ? savedQuality : "auto";
   let qualityTimer;
   let activeVideo;
+  let hiddenLive;
+  let liveRetry;
   let toolbar;
+  let hideTimer;
   let framePending = false;
   let closeOpenMenu;
+
+  // Embeds can assign a generated ID to the player inside #player.
+  function findPlayer(doc) {
+    if (!isEmbed) {
+      return doc.getElementById("movie_player");
+    }
+    return doc.querySelector(".html5-video-player")
+      ?? doc.getElementById("movie_player")
+      ?? doc.getElementById("video-player")
+      ?? doc.getElementById("player");
+  }
+
+  function playerVideoId(player) {
+    try {
+      const id = player?.getVideoData?.()?.video_id || player?.getPlayerResponse?.()?.videoDetails?.videoId;
+      return /^[\w-]{11}$/.test(id ?? "") ? id : null;
+    } catch {
+      // The player API can exist before the video data is ready.
+      return null;
+    }
+  }
 
   function getVideoId() {
     const url = new URL(location.href);
     if (url.pathname === "/watch") {
       const id = url.searchParams.get("v");
       return /^[\w-]{11}$/.test(id ?? "") ? id : null;
+    }
+    if (isEmbed) {
+      const player = findPlayer(unsafeWindow.document);
+      const id = playerVideoId(player);
+      if (id) {
+        return id;
+      }
+      const pathId = url.pathname.match(/^\/embed\/([\w-]{11})\/?$/)?.[1];
+      return pathId && pathId !== "videoseries" && pathId !== "live_stream" ? pathId : null;
     }
     return url.pathname.match(/^\/live\/([\w-]{11})\/?$/)?.[1] ?? null;
   }
@@ -61,10 +124,29 @@
       : undefined;
   }
 
+  async function watchPageHtml(videoId) {
+    const path = "/watch?v=" + videoId;
+    if (location.hostname === "www.youtube.com") {
+      const page = await fetch(path, { signal: AbortSignal.timeout(5000) });
+      return page.ok ? page.text() : null;
+    }
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: "GET",
+        url: "https://www.youtube.com" + path,
+        anonymous: true,
+        timeout: 5000,
+        onload: page => resolve(page.status === 200 ? page.responseText : null),
+        onerror: () => reject(new Error("영상 정보를 가져올 수 없습니다.")),
+        ontimeout: () => reject(new Error("영상 정보 요청 시간이 초과됐습니다."))
+      });
+    });
+  }
+
   async function videoMetadata(videoId, needsDate) {
     let playerResponse;
     try {
-      playerResponse = unsafeWindow.document.getElementById("movie_player")?.getPlayerResponse?.();
+      playerResponse = findPlayer(unsafeWindow.document)?.getPlayerResponse?.();
     } catch (error) {
       console.warn("YouTube Player Tools: 플레이어 정보를 읽을 수 없습니다.", error);
     }
@@ -85,9 +167,9 @@
     }
     if (!(title && channel && (!needsDate || uploaded))) {
       try {
-        const page = await fetch("/watch?v=" + videoId, { signal: AbortSignal.timeout(5000) });
-        if (page.ok) {
-          const html = new DOMParser().parseFromString(await page.text(), "text/html");
+        const page = await watchPageHtml(videoId);
+        if (page) {
+          const html = new DOMParser().parseFromString(page, "text/html");
           const content = selector => html.querySelector(selector)?.getAttribute("content");
           title ||= content('meta[property="og:title"]') || content('meta[itemprop="name"]');
           channel ||= html.querySelector('[itemprop="author"] [itemprop="name"]')?.getAttribute("content");
@@ -215,9 +297,96 @@
   }
 
   function getCurrentPlayer(videoId) {
-    const player = unsafeWindow.document.getElementById("movie_player");
-    const playerVideoId = player?.getVideoData?.()?.video_id;
-    return player && (!playerVideoId || playerVideoId === videoId) ? player : null;
+    const player = findPlayer(unsafeWindow.document);
+    const currentId = playerVideoId(player);
+    return player && (!currentId || currentId === videoId) ? player : null;
+  }
+
+  function mutedLivePlayer(videoId) {
+    if (!videoId || !activeVideo?.isConnected || activeVideo.ended) {
+      return null;
+    }
+    const player = getCurrentPlayer(videoId);
+    if (!player || player.matches(".ad-showing, .ad-interrupting")) {
+      return null;
+    }
+    if (!activeVideo.muted && activeVideo.volume !== 0 && !player.isMuted?.()) {
+      return null;
+    }
+    // isLiveContent is also true for archived broadcasts.
+    const live = player.getVideoData?.()?.isLive ?? player.getPlayerResponse?.()?.videoDetails?.isLive;
+    return live === true ? player : null;
+  }
+
+  function atLiveHead(player) {
+    return player.isAtLiveHead?.()
+      ?? player.getProgressState?.()?.isAtLiveHead
+      ?? player.querySelector(".ytp-live-badge")?.classList.contains("ytp-live-badge-is-livehead");
+  }
+
+  function liveTime(player) {
+    // The player clock includes the offset of the moving live window.
+    const time = player.getCurrentTime?.();
+    return Number.isFinite(time) ? time : activeVideo.currentTime;
+  }
+
+  function cancelLiveReturn() {
+    hiddenLive = undefined;
+    clearTimeout(liveRetry);
+  }
+
+  function restoreLive(session, retry = false) {
+    if (document.hidden || !toolsEnabled || getVideoId() !== session.id) {
+      return;
+    }
+    const player = mutedLivePlayer(session.id);
+    if (!player || (retry && activeVideo.paused)) {
+      return;
+    }
+    const lostTime = (Date.now() - session.when) / 1000 - (liveTime(player) - session.time);
+    if (activeVideo.paused) {
+      activeVideo.play().catch(error => console.warn("YouTube Player Tools: 라이브 재생을 재개할 수 없습니다.", error));
+    }
+    if (!retry) {
+      liveRetry = setTimeout(() => restoreLive(session, true), 1200);
+    }
+    if (activeVideo.seeking) {
+      return;
+    }
+    const behind = atLiveHead(player) === false;
+    if (retry && !behind && lostTime > 2) {
+      // YouTube can still label a stalled stream as live. Only recover the
+      // measured delay, since the reported duration can extend into the future.
+      const ranges = activeVideo.seekable;
+      const last = ranges.length - 1;
+      const target = activeVideo.currentTime + lostTime;
+      if (last >= 0 && target >= ranges.start(last) && target <= ranges.end(last)) {
+        activeVideo.currentTime = target;
+      }
+    } else if (behind || lostTime > 2) {
+      if (typeof player.seekToLiveHead === "function") {
+        player.seekToLiveHead();
+      } else {
+        player.querySelector(".ytp-live-badge")?.click();
+      }
+    }
+  }
+
+  function handleVisibilityChange() {
+    const session = hiddenLive;
+    cancelLiveReturn();
+    if (document.hidden) {
+      if (!activeVideo || activeVideo.paused || activeVideo.seeking) {
+        return;
+      }
+      const id = getVideoId();
+      const player = mutedLivePlayer(id);
+      if (player && atLiveHead(player)) {
+        hiddenLive = { id, time: liveTime(player), when: Date.now() };
+      }
+    } else if (session) {
+      restoreLive(session);
+    }
   }
 
   function getPlayerQualities(player) {
@@ -312,8 +481,11 @@
 
   function scheduleQuality(reset = false) {
     clearTimeout(qualityTimer);
+    if (!toolsEnabled || (quality === "auto" && !reset)) {
+      return;
+    }
     const videoId = getVideoId();
-    if (!videoId || (quality === "auto" && !reset)) {
+    if (!videoId) {
       return;
     }
     let attempts = 0;
@@ -485,6 +657,9 @@
   function createToolbar() {
     const element = document.createElement("div");
     element.id = "ytpt-controls";
+    if (isEmbed) {
+      element.className = "ytpt-embed";
+    }
     element.setAttribute("role", "group");
     element.setAttribute("aria-label", "YouTube Player Tools");
     for (const type of ["click", "keydown", "keyup"]) {
@@ -507,19 +682,46 @@
     return element;
   }
 
+  function showEmbedTools() {
+    clearTimeout(hideTimer);
+    if (!toolbar) {
+      return;
+    }
+    toolbar.classList.remove("ytpt-idle");
+    if (activeVideo && !activeVideo.paused) {
+      hideTimer = setTimeout(() => toolbar.classList.add("ytpt-idle"), 2500);
+    }
+  }
+
   function syncPlayer() {
-    const player = getVideoId() ? document.getElementById("movie_player") : null;
-    const controls = player?.querySelector(".ytp-right-controls");
+    const player = toolsEnabled && (isEmbed || getVideoId()) ? findPlayer(document) : null;
     const video = player?.querySelector("video") ?? null;
+    // Embedded YouTube overlays can cover #movie_player from a sibling layer.
+    const controls = isEmbed && player
+      ? document.fullscreenElement ?? document.body
+      : player?.querySelector(".ytp-right-controls");
     if (video !== activeVideo) {
+      cancelLiveReturn();
       activeVideo?.removeEventListener("loadedmetadata", handleVideoReady);
       activeVideo = video;
-      activeVideo?.addEventListener("loadedmetadata", handleVideoReady);
-      handleVideoReady();
+      clearTimeout(qualityTimer);
+      if (activeVideo) {
+        activeVideo.addEventListener("loadedmetadata", handleVideoReady);
+        handleVideoReady();
+      }
+      if (isEmbed) {
+        showEmbedTools();
+      }
     }
     if (controls && toolbar?.parentNode !== controls) {
+      closeOpenMenu?.();
       toolbar ??= createToolbar();
-      controls.prepend(toolbar);
+      if (isEmbed) {
+        controls.append(toolbar);
+        showEmbedTools();
+      } else {
+        controls.prepend(toolbar);
+      }
     } else if (!controls) {
       closeOpenMenu?.();
       toolbar?.remove();
@@ -527,7 +729,7 @@
   }
 
   function scheduleSync() {
-    if (framePending) {
+    if (!toolsEnabled || framePending) {
       return;
     }
     framePending = true;
@@ -537,27 +739,82 @@
     });
   }
 
-  GM_addStyle([
+  const styles = [
     "#ytpt-controls{display:inline-flex;align-items:center;gap:4px;height:100%;margin:0 6px;vertical-align:top}",
+    "#ytpt-controls.ytpt-embed{position:fixed;z-index:10000;right:8px;bottom:clamp(46px,12%,76px);height:auto;max-width:calc(100% - 16px);margin:0;flex-wrap:wrap;justify-content:flex-end;pointer-events:auto;font:600 13px/1.3 system-ui,sans-serif;transition:opacity .15s}",
+    "#ytpt-controls.ytpt-idle:not(:hover):not(:has(:focus-visible,[aria-expanded=true])){opacity:0;pointer-events:none}",
     "#ytpt-controls .ytpt-menu-group{display:flex;align-items:center}",
     "#ytpt-controls button{color:#fff;background:transparent;border:0;padding:4px 6px;font:inherit;line-height:1.2;cursor:pointer;text-shadow:0 1px 3px #000,0 0 4px #000}",
     "#ytpt-controls button:hover,#ytpt-controls button[aria-expanded=true]{text-decoration:underline;text-underline-offset:3px}",
     "#ytpt-controls button:disabled{opacity:.55;cursor:wait}",
+    "@media(max-width:480px){#ytpt-controls.ytpt-embed{gap:1px}#ytpt-controls.ytpt-embed button{padding-inline:3px;font-size:11px}}",
     ".ytpt-menu-panel{position:fixed;inset:auto;margin:0;min-width:7rem;overflow-y:auto;overscroll-behavior:contain;padding:3px;color:#fff;background:transparent;border:0}",
     ".ytpt-menu-panel button{display:block;width:100%;color:#fff;background:transparent;border:0;border-radius:5px;padding:6px 10px;font:600 13px/1.25 system-ui,sans-serif;text-align:left;cursor:pointer;white-space:nowrap;text-shadow:0 1px 2px #000,0 0 4px #000,0 0 8px #000}",
     ".ytpt-menu-panel button[aria-pressed=true]{font-weight:750;text-decoration:underline;text-underline-offset:3px}",
     ".ytpt-menu-panel button:hover,.ytpt-menu-panel button:focus-visible{background:#1b1b1b66;backdrop-filter:blur(4px)}"
-  ].join("\n"));
-  document.addEventListener("pointerdown", event => {
+  ].join("\n");
+  let stylesAdded = false;
+  const playerObserver = new MutationObserver(scheduleSync);
+
+  function closeOnOutsideClick(event) {
+    cancelLiveReturn();
     if (!toolbar?.contains(event.target)) {
       closeOpenMenu?.();
     }
-  }, true);
-  document.addEventListener("yt-navigate-finish", () => {
+  }
+
+  function handleNavigation() {
+    cancelLiveReturn();
     closeOpenMenu?.();
     scheduleSync();
     scheduleQuality();
-  });
-  new MutationObserver(scheduleSync).observe(document.body, { childList: true, subtree: true });
-  syncPlayer();
+  }
+
+  function listenForEmbedEvents(enable) {
+    const method = enable ? "addEventListener" : "removeEventListener";
+    document[method]("fullscreenchange", scheduleSync);
+    for (const event of ["pointermove", "pointerdown", "play", "pause"]) {
+      document[method](event, showEmbedTools, true);
+    }
+  }
+
+  function updateEmbedSetting(enabled) {
+    if (externalEmbedsEnabled === enabled) {
+      return;
+    }
+    externalEmbedsEnabled = enabled;
+    registerEmbedSetting(enabled);
+    const shouldEnable = alwaysEnabled || enabled;
+    if (toolsEnabled === shouldEnable) {
+      return;
+    }
+    toolsEnabled = shouldEnable;
+    if (isEmbed) {
+      listenForEmbedEvents(toolsEnabled);
+    }
+    if (toolsEnabled) {
+      if (!stylesAdded) {
+        GM_addStyle(styles);
+        stylesAdded = true;
+      }
+      document.addEventListener("pointerdown", closeOnOutsideClick, true);
+      document.addEventListener("keydown", cancelLiveReturn, true);
+      document.addEventListener("visibilitychange", handleVisibilityChange, true);
+      document.addEventListener("yt-navigate-finish", handleNavigation);
+      playerObserver.observe(document.body, { childList: true, subtree: true });
+    } else {
+      playerObserver.disconnect();
+      document.removeEventListener("pointerdown", closeOnOutsideClick, true);
+      document.removeEventListener("keydown", cancelLiveReturn, true);
+      document.removeEventListener("visibilitychange", handleVisibilityChange, true);
+      document.removeEventListener("yt-navigate-finish", handleNavigation);
+      cancelLiveReturn();
+      clearTimeout(qualityTimer);
+      clearTimeout(hideTimer);
+    }
+    syncPlayer();
+  }
+
+  GM_addValueChangeListener(externalEmbedsKey, (_key, _old, value) => updateEmbedSetting(value === true));
+  updateEmbedSetting(GM_getValue(externalEmbedsKey, false) === true);
 })();

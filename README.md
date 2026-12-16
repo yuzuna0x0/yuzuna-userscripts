@@ -4,7 +4,21 @@
 | --- | --- | --- |
 | DCinside Auto Scroll Right | 디시인사이드 갤러리를 열 때 화면을 오른쪽으로 175px 스크롤합니다. | [설치](https://raw.githubusercontent.com/yuzuna0x0/yuzuna-userscripts/main/dcinside-auto-scroll-right.user.js) · [코드 보기](dcinside-auto-scroll-right.user.js) |
 | Backspace to Go Back | 입력창이나 편집 영역 밖에서 Backspace를 누르면 이전 페이지로 이동합니다. | [설치](https://raw.githubusercontent.com/yuzuna0x0/yuzuna-userscripts/main/backspace-to-go-back.user.js) · [코드 보기](backspace-to-go-back.user.js) |
-| YouTube Player Tools | 영상 프레임 PNG 캡처, 화질 고정, 썸네일 다운로드, 배속 조절 기능을 제공합니다. | [설치](https://raw.githubusercontent.com/yuzuna0x0/yuzuna-userscripts/main/youtube-player-tools.user.js) · [코드 보기](youtube-player-tools.user.js) |
+| YouTube Player Tools | 영상 캡처, 썸네일 다운로드, 화질 고정, 배속 조절, 음소거한 라이브 자동 복귀를 지원합니다. | [설치](https://raw.githubusercontent.com/yuzuna0x0/yuzuna-userscripts/main/youtube-player-tools.user.js) · [코드 보기](youtube-player-tools.user.js) |
+
+## YouTube Player Tools 1.0.4
+
+### 다른 사이트에서 사용하기
+
+YouTube와 Holodex에서는 기본으로 켜져 있습니다. 다른 사이트에 삽입된 YouTube 플레이어에서도 사용하려면 YouTube를 연 뒤 **Tampermonkey → YouTube Player Tools → 다른 사이트의 유튜브 플레이어 → 켜기**를 선택하세요.
+
+삽입된 영상에서는 마우스를 움직이면 오른쪽 아래에 도구가 나타납니다. 화질이나 배속에 마우스를 올리면 옵션을 선택할 수 있습니다.
+
+### 라이브 자동 복귀
+
+음소거하거나 볼륨을 0으로 설정한 채 실시간으로 시청하다가 탭을 옮기면, 돌아왔을 때 밀린 재생 위치를 최신 시점으로 맞춥니다. Holodex 멀티뷰에서는 각 플레이어가 독립적으로 동작합니다.
+
+탭을 떠날 때 소리가 켜져 있거나 일시정지한 방송, 되감아 보던 방송, 다시보기 영상은 자동으로 이동하지 않습니다.
 
 ## 설치와 업데이트
 
