@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Player Tools
 // @namespace    https://github.com/yuzuna0x0
-// @version      1.0.4
+// @version      1.0.5
 // @description  동영상 프레임 캡처, 화질 고정, 썸네일 다운로드, 배속 조절, 음소거한 라이브 자동 복귀
 // @author       yuzuna0x0
 // @homepageURL  https://github.com/yuzuna0x0/yuzuna-userscripts
@@ -64,11 +64,17 @@
   const savedSpeed = Number(GM_getValue(speedKey, 1));
   const savedQuality = GM_getValue(qualityKey, "auto");
   let speed = speeds.includes(savedSpeed) ? savedSpeed : 1;
+  let normalSpeedLiveId = null;
+  let speedMenu;
   let quality = qualityLabels.has(savedQuality) ? savedQuality : "auto";
   let qualityTimer;
   let activeVideo;
-  let hiddenLive;
+  let seekInput;
+  let rewoundLiveId;
+  let liveReturn;
   let liveRetry;
+  // A suspended player may not refresh its live window for several seconds.
+  const liveReturnDelays = [400, 800, 1800, 3000, 4000];
   let toolbar;
   let hideTimer;
   let framePending = false;
@@ -291,8 +297,45 @@
   }
 
   function applySpeed() {
-    if (activeVideo && activeVideo.playbackRate !== speed) {
-      activeVideo.playbackRate = speed;
+    if (normalSpeedLiveId && getVideoId() !== normalSpeedLiveId) {
+      normalSpeedLiveId = null;
+    }
+    activeVideo?.removeEventListener("timeupdate", checkLiveSpeed);
+    checkLiveSpeed();
+    const rate = normalSpeedLiveId ? 1 : speed;
+    speedMenu?.setSelected(rate);
+    if (activeVideo && activeVideo.playbackRate !== rate) {
+      activeVideo.playbackRate = rate;
+    }
+  }
+
+  function checkLiveSpeed(event) {
+    const video = activeVideo;
+    if (!video || speed <= 1 || video.seeking || video.ended) {
+      return;
+    }
+    if (normalSpeedLiveId && video.playbackRate === 1) {
+      return;
+    }
+    const id = getVideoId();
+    const player = livePlayer(id);
+    if (!player) {
+      video.removeEventListener("timeupdate", checkLiveSpeed);
+      return;
+    }
+    if (id !== normalSpeedLiveId && !reachedLiveEdge(player)) {
+      if (event?.type !== "timeupdate") {
+        video.addEventListener("timeupdate", checkLiveSpeed);
+      }
+      return;
+    }
+    // Keep this stream at 1x across buffering without overwriting the saved speed.
+    normalSpeedLiveId = id;
+    rewoundLiveId = null;
+    video.removeEventListener("timeupdate", checkLiveSpeed);
+    speedMenu?.setSelected(1);
+    if (video.playbackRate > 1) {
+      video.playbackRate = 1;
     }
   }
 
@@ -302,7 +345,7 @@
     return player && (!currentId || currentId === videoId) ? player : null;
   }
 
-  function mutedLivePlayer(videoId) {
+  function livePlayer(videoId) {
     if (!videoId || !activeVideo?.isConnected || activeVideo.ended) {
       return null;
     }
@@ -310,18 +353,31 @@
     if (!player || player.matches(".ad-showing, .ad-interrupting")) {
       return null;
     }
-    if (!activeVideo.muted && activeVideo.volume !== 0 && !player.isMuted?.()) {
+    // isLiveContent is also true for archived broadcasts.
+    try {
+      const live = player.getVideoData?.()?.isLive ?? player.getPlayerResponse?.()?.videoDetails?.isLive;
+      return live === true ? player : null;
+    } catch {
       return null;
     }
-    // isLiveContent is also true for archived broadcasts.
-    const live = player.getVideoData?.()?.isLive ?? player.getPlayerResponse?.()?.videoDetails?.isLive;
-    return live === true ? player : null;
+  }
+
+  function isMuted(player) {
+    return activeVideo.muted || activeVideo.volume === 0 || player.isMuted?.();
   }
 
   function atLiveHead(player) {
     return player.isAtLiveHead?.()
       ?? player.getProgressState?.()?.isAtLiveHead
       ?? player.querySelector(".ytp-live-badge")?.classList.contains("ytp-live-badge-is-livehead");
+  }
+
+  function reachedLiveEdge(player) {
+    // Use the player's live timeline. A local buffer can run out far behind live.
+    const progress = player.getProgressState?.();
+    const gap = progress?.seekableEnd - progress?.current;
+    return (progress?.isAtLiveHead ?? atLiveHead(player))
+      || (progress?.allowSeeking && progress.seekableEnd > 0 && gap >= 0 && gap <= 1);
   }
 
   function liveTime(player) {
@@ -331,61 +387,152 @@
   }
 
   function cancelLiveReturn() {
-    hiddenLive = undefined;
+    liveReturn = undefined;
     clearTimeout(liveRetry);
   }
 
-  function restoreLive(session, retry = false) {
-    if (document.hidden || !toolsEnabled || getVideoId() !== session.id) {
+  // Being behind does not by itself mean the viewer rewound the stream.
+  function handlePlayerInput(event) {
+    cancelLiveReturn();
+    seekInput = null;
+    if (!activeVideo || document.hidden) {
       return;
     }
-    const player = mutedLivePlayer(session.id);
-    if (!player || (retry && activeVideo.paused)) {
+    if (event.type === "keydown") {
+      if (!/^(ArrowLeft|ArrowRight|Home|End|[0-9jl]|MediaRewind)$/i.test(event.key)
+          || event.target.isContentEditable || event.target.matches?.("input, textarea, select")) {
+        return;
+      }
+    } else if (!event.target.closest?.(".html5-video-player, #player-controls, #player")) {
       return;
     }
-    const lostTime = (Date.now() - session.when) / 1000 - (liveTime(player) - session.time);
-    if (activeVideo.paused) {
-      activeVideo.play().catch(error => console.warn("YouTube Player Tools: 라이브 재생을 재개할 수 없습니다.", error));
+    seekInput = {
+      id: getVideoId(), time: activeVideo.currentTime,
+      until: performance.now() + (event.type === "pointerdown" ? 30000 : 1500)
+    };
+  }
+
+  function finishPointerSeek() {
+    if (seekInput) {
+      seekInput.until = performance.now() + 1500;
     }
-    if (!retry) {
-      liveRetry = setTimeout(() => restoreLive(session, true), 1200);
-    }
-    if (activeVideo.seeking) {
+  }
+
+  function rememberRewind() {
+    if (!seekInput || document.hidden || performance.now() > seekInput.until
+        || seekInput.id !== getVideoId()) {
       return;
     }
-    const behind = atLiveHead(player) === false;
-    if (retry && !behind && lostTime > 2) {
-      // YouTube can still label a stalled stream as live. Only recover the
-      // measured delay, since the reported duration can extend into the future.
+    if (activeVideo.currentTime < seekInput.time - 0.25) {
+      rewoundLiveId = seekInput.id;
+    }
+  }
+
+  function liveGap(player) {
+    const progress = player.getProgressState?.();
+    const gap = progress?.seekableEnd - progress?.current;
+    return progress?.allowSeeking && Number.isFinite(gap) && gap > 0 ? gap : 0;
+  }
+
+  function syncLivePosition(player, session) {
+    const now = Date.now();
+    if (activeVideo.seeking || now - session.lastSeek < 1000) {
+      return;
+    }
+    const gap = liveGap(player);
+    const elapsed = (now - session.when) / 1000;
+    const lostTime = Math.min(session.awaySeconds, elapsed - (liveTime(player) - session.time));
+    if (atLiveHead(player) !== false && gap <= 2 && lostTime <= 2) {
+      return;
+    }
+    // Prefer YouTube's live button. If it did nothing, translate a measured
+    // DVR gap or elapsed time into the video's own (possibly offset) timeline.
+    const retry = session.lastSeek !== 0;
+    session.lastSeek = now;
+    if (retry && (gap > 2 || lostTime > 2)) {
       const ranges = activeVideo.seekable;
       const last = ranges.length - 1;
-      const target = activeVideo.currentTime + lostTime;
+      const target = activeVideo.currentTime + (gap > 2 ? gap - 0.5 : lostTime);
       if (last >= 0 && target >= ranges.start(last) && target <= ranges.end(last)) {
         activeVideo.currentTime = target;
+        // Don't add the same hidden interval again while the player is buffering.
+        session.awaySeconds = 0;
+        return;
       }
-    } else if (behind || lostTime > 2) {
-      if (typeof player.seekToLiveHead === "function") {
-        player.seekToLiveHead();
-      } else {
-        player.querySelector(".ytp-live-badge")?.click();
-      }
+    }
+    if (typeof player.seekToLiveHead === "function") {
+      player.seekToLiveHead();
+    } else {
+      player.querySelector(".ytp-live-badge")?.click();
+    }
+  }
+
+  function restoreLive(session, check = 0) {
+    if (session !== liveReturn || document.hidden || !toolsEnabled) {
+      return;
+    }
+    const id = getVideoId();
+    if (id && id !== session.id) {
+      cancelLiveReturn();
+      return;
+    }
+    // Keep the next check even when metadata or the replacement video isn't ready.
+    if (check < liveReturnDelays.length) {
+      liveRetry = setTimeout(() => restoreLive(session, check + 1), liveReturnDelays[check]);
+    } else {
+      liveReturn = undefined;
+    }
+    if (!activeVideo?.isConnected) {
+      syncPlayer();
+    }
+    const player = id && livePlayer(id);
+    if (!player) {
+      return;
+    }
+    if (!isMuted(player)) {
+      cancelLiveReturn();
+      return;
+    }
+    // Only count checks where the matching live player was actually ready.
+    const readyCheck = session.readyChecks++;
+    syncLivePosition(player, session);
+    if (!activeVideo.paused || readyCheck >= 4) {
+      return;
+    }
+    // Alternate player and media controls if one of them did not resume the stream.
+    if (readyCheck % 2 === 1 && typeof player.playVideo === "function") {
+      player.playVideo();
+    } else {
+      activeVideo.play().catch(error => {
+        if (error.name !== "AbortError") {
+          console.warn("YouTube Player Tools: 라이브 재생을 재개할 수 없습니다.", error);
+        }
+      });
     }
   }
 
   function handleVisibilityChange() {
-    const session = hiddenLive;
-    cancelLiveReturn();
+    clearTimeout(liveRetry);
+    seekInput = null;
     if (document.hidden) {
-      if (!activeVideo || activeVideo.paused || activeVideo.seeking) {
+      const id = getVideoId();
+      if (liveReturn && liveReturn.id === id) {
         return;
       }
-      const id = getVideoId();
-      const player = mutedLivePlayer(id);
-      if (player && atLiveHead(player)) {
-        hiddenLive = { id, time: liveTime(player), when: Date.now() };
+      liveReturn = undefined;
+      if (!activeVideo || activeVideo.paused) {
+        return;
       }
-    } else if (session) {
-      restoreLive(session);
+      const player = livePlayer(id);
+      if (!player || !isMuted(player) || (rewoundLiveId === id && (!atLiveHead(player) || liveGap(player) > 2))) {
+        return;
+      }
+      rewoundLiveId = null;
+      liveReturn = { id, time: liveTime(player), when: Date.now(), lastSeek: 0 };
+    } else if (liveReturn) {
+      liveReturn.awaySeconds = (Date.now() - liveReturn.when) / 1000;
+      liveReturn.readyChecks = 0;
+      restoreLive(liveReturn);
     }
   }
 
@@ -542,7 +689,9 @@
       const opensBelow = below >= 96 || below >= above;
       panel.style.maxHeight = Math.max(24, Math.min(320, opensBelow ? below : above)) + "px";
       const { width, height } = panel.getBoundingClientRect();
-      panel.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)) + "px";
+      // Keep the open menu inside the toolbar's right edge, clear of fullscreen.
+      const rightLimit = isEmbed ? toolbar.getBoundingClientRect().right : window.innerWidth - 8;
+      panel.style.left = Math.max(8, Math.min(rect.left, rightLimit - width)) + "px";
       panel.style.top = (opensBelow ? rect.bottom : Math.max(8, rect.top - height)) + "px";
     }
 
@@ -633,7 +782,15 @@
       }
     });
     group.append(trigger, panel);
-    return group;
+    return {
+      group,
+      setSelected(value) {
+        if (selected !== value) {
+          selected = value;
+          renderOptions(typeof getOptions === "function" ? getOptions() : getOptions);
+        }
+      }
+    };
   }
 
   function makeAction(label, title, action) {
@@ -665,19 +822,23 @@
     for (const type of ["click", "keydown", "keyup"]) {
       element.addEventListener(type, event => event.stopPropagation());
     }
+    const qualityMenu = makeMenu("ytpt-quality", "화질", getQualityOptions, quality, value => {
+      quality = value;
+      GM_setValue(qualityKey, value);
+      scheduleQuality(true);
+    });
+    const rates = speeds.map(value => [value, value + "×"]);
+    speedMenu = makeMenu("ytpt-speed", "배속", rates, normalSpeedLiveId ? 1 : speed, value => {
+      normalSpeedLiveId = null;
+      speed = value;
+      GM_setValue(speedKey, speed);
+      applySpeed();
+    });
     element.append(
       makeAction("캡처", "현재 프레임을 PNG로 저장", captureFrame),
       makeAction("썸네일", "썸네일을 PNG로 저장", downloadThumbnail),
-      makeMenu("ytpt-quality", "화질", getQualityOptions, quality, value => {
-        quality = value;
-        GM_setValue(qualityKey, value);
-        scheduleQuality(true);
-      }),
-      makeMenu("ytpt-speed", "배속", speeds.map(value => [value, value + "×"]), speed, value => {
-        speed = value;
-        GM_setValue(speedKey, speed);
-        applySpeed();
-      })
+      qualityMenu.group,
+      speedMenu.group
     );
     return element;
   }
@@ -701,8 +862,14 @@
       ? document.fullscreenElement ?? document.body
       : player?.querySelector(".ytp-right-controls");
     if (video !== activeVideo) {
-      cancelLiveReturn();
+      activeVideo?.removeEventListener("seeking", rememberRewind);
+      video?.addEventListener("seeking", rememberRewind);
       activeVideo?.removeEventListener("loadedmetadata", handleVideoReady);
+      activeVideo?.removeEventListener("timeupdate", checkLiveSpeed);
+      for (const event of ["playing", "seeked", "waiting", "ratechange"]) {
+        activeVideo?.removeEventListener(event, checkLiveSpeed);
+        video?.addEventListener(event, checkLiveSpeed);
+      }
       activeVideo = video;
       clearTimeout(qualityTimer);
       if (activeVideo) {
@@ -742,6 +909,9 @@
   const styles = [
     "#ytpt-controls{display:inline-flex;align-items:center;gap:4px;height:100%;margin:0 6px;vertical-align:top}",
     "#ytpt-controls.ytpt-embed{position:fixed;z-index:10000;right:8px;bottom:clamp(46px,12%,76px);height:auto;max-width:calc(100% - 16px);margin:0;flex-wrap:wrap;justify-content:flex-end;pointer-events:auto;font:600 13px/1.3 system-ui,sans-serif;transition:opacity .15s}",
+    // Leave room for the embedded player's 48px fullscreen button and seek bar.
+    "@media(min-height:400px){#ytpt-controls.ytpt-embed{right:88px;bottom:100px;max-width:calc(100% - 96px)}}",
+    "@media(max-height:220px){#ytpt-controls.ytpt-embed{right:56px;max-width:calc(100% - 64px)}}",
     "#ytpt-controls.ytpt-idle:not(:hover):not(:has(:focus-visible,[aria-expanded=true])){opacity:0;pointer-events:none}",
     "#ytpt-controls .ytpt-menu-group{display:flex;align-items:center}",
     "#ytpt-controls button{color:#fff;background:transparent;border:0;padding:4px 6px;font:inherit;line-height:1.2;cursor:pointer;text-shadow:0 1px 3px #000,0 0 4px #000}",
@@ -757,14 +927,20 @@
   const playerObserver = new MutationObserver(scheduleSync);
 
   function closeOnOutsideClick(event) {
-    cancelLiveReturn();
+    handlePlayerInput(event);
     if (!toolbar?.contains(event.target)) {
       closeOpenMenu?.();
     }
   }
 
   function handleNavigation() {
-    cancelLiveReturn();
+    const id = getVideoId();
+    if (liveReturn && id !== liveReturn.id) {
+      cancelLiveReturn();
+    }
+    if (rewoundLiveId !== id) {
+      rewoundLiveId = null;
+    }
     closeOpenMenu?.();
     scheduleSync();
     scheduleQuality();
@@ -798,15 +974,19 @@
         stylesAdded = true;
       }
       document.addEventListener("pointerdown", closeOnOutsideClick, true);
-      document.addEventListener("keydown", cancelLiveReturn, true);
-      document.addEventListener("visibilitychange", handleVisibilityChange, true);
+      document.addEventListener("pointerup", finishPointerSeek, true);
+      document.addEventListener("pointercancel", finishPointerSeek, true);
+      document.addEventListener("keydown", handlePlayerInput, true);
+      window.addEventListener("visibilitychange", handleVisibilityChange, true);
       document.addEventListener("yt-navigate-finish", handleNavigation);
       playerObserver.observe(document.body, { childList: true, subtree: true });
     } else {
       playerObserver.disconnect();
       document.removeEventListener("pointerdown", closeOnOutsideClick, true);
-      document.removeEventListener("keydown", cancelLiveReturn, true);
-      document.removeEventListener("visibilitychange", handleVisibilityChange, true);
+      document.removeEventListener("pointerup", finishPointerSeek, true);
+      document.removeEventListener("pointercancel", finishPointerSeek, true);
+      document.removeEventListener("keydown", handlePlayerInput, true);
+      window.removeEventListener("visibilitychange", handleVisibilityChange, true);
       document.removeEventListener("yt-navigate-finish", handleNavigation);
       cancelLiveReturn();
       clearTimeout(qualityTimer);
